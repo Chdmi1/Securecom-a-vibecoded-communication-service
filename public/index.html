@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827">
+  <title>SecureCom — Salon chiffré</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #101827;
+      color: #e5e7eb;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 1rem; }
+    main { width: min(100%, 760px); min-height: min(780px, 92vh); display: flex; flex-direction: column; border: 1px solid #293548; border-radius: 18px; background: #172235; overflow: hidden; box-shadow: 0 24px 70px #0005; }
+    header { padding: 1.25rem 1.5rem; border-bottom: 1px solid #293548; }
+    h1 { margin: 0; font-size: 1.4rem; }
+    header p { margin: .35rem 0 0; color: #aab6c8; font-size: .92rem; }
+    form { display: flex; gap: .65rem; padding: 1rem 1.25rem; }
+    #join-form { border-bottom: 1px solid #293548; flex-wrap: wrap; }
+    input, button { font: inherit; border-radius: 9px; }
+    input { min-width: 0; flex: 1; padding: .75rem .85rem; color: #f8fafc; background: #101827; border: 1px solid #3b4a60; }
+    input:focus { outline: 2px solid #60a5fa; outline-offset: 1px; }
+    button { border: 0; padding: .75rem 1rem; color: #08111f; background: #7dd3fc; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    #join-error { flex-basis: 100%; color: #fca5a5; min-height: 1.2em; }
+    .content { flex: 1; min-height: 220px; display: grid; grid-template-columns: minmax(0, 1fr) 175px; }
+    #messages { list-style: none; margin: 0; padding: 1rem 1.25rem; overflow-y: auto; display: flex; flex-direction: column; gap: .7rem; }
+    #messages li { max-width: 100%; overflow-wrap: anywhere; padding: .65rem .8rem; border-radius: 10px; background: #223149; }
+    #messages li.system { color: #aab6c8; background: transparent; padding: .1rem .25rem; font-size: .9rem; }
+    #messages strong { color: #7dd3fc; }
+    aside { padding: 1rem; border-left: 1px solid #293548; color: #aab6c8; }
+    aside h2 { margin: 0 0 .65rem; font-size: .95rem; color: #e5e7eb; }
+    #users { margin: 0; padding-left: 1.2rem; overflow-wrap: anywhere; }
+    #chat-form { border-top: 1px solid #293548; }
+    .hint { margin: 0; padding: 0 1.25rem 1rem; color: #8998ad; font-size: .82rem; }
+    @media (max-width: 560px) {
+      .content { grid-template-columns: minmax(0, 1fr); }
+      aside { border-left: 0; border-top: 1px solid #293548; }
+      #users { display: flex; flex-wrap: wrap; gap: .4rem 1.2rem; }
+      form { padding-inline: .85rem; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>🔐 SecureCom</h1>
+      <p>Les messages sont chiffrés dans votre navigateur avant d’être envoyés.</p>
+    </header>
+
+    <form id="join-form" autocomplete="on">
+      <input id="nickname" maxlength="32" placeholder="Votre pseudo" aria-label="Votre pseudo" autocomplete="nickname" required>
+      <input id="secret" type="password" minlength="8" placeholder="Phrase secrète partagée (8 caractères minimum)" aria-label="Phrase secrète partagée" autocomplete="off" required>
+      <button type="submit">Rejoindre</button>
+      <div id="join-error" role="alert"></div>
+    </form>
+
+    <section class="content" aria-label="Salon de discussion">
+      <ol id="messages" aria-live="polite" aria-label="Messages"></ol>
+      <aside>
+        <h2>En ligne</h2>
+        <ul id="users"></ul>
+      </aside>
+    </section>
+
+    <form id="chat-form">
+      <input id="message" maxlength="4000" placeholder="Écrire un message…" aria-label="Message" autocomplete="off" required disabled>
+      <button id="send" type="submit" disabled>Envoyer</button>
+    </form>
+    <p class="hint">Partagez la même phrase secrète avec votre correspondant par un autre moyen. Ne l’envoyez pas dans le salon.</p>
+  </main>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    "use strict";
+
+    const socket = io();
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const joinForm = document.getElementById("join-form");
+    const chatForm = document.getElementById("chat-form");
+    const nicknameInput = document.getElementById("nickname");
+    const secretInput = document.getElementById("secret");
+    const messageInput = document.getElementById("message");
+    const sendButton = document.getElementById("send");
+    const messages = document.getElementById("messages");
+    const users = document.getElementById("users");
+    const joinError = document.getElementById("join-error");
+    let nickname = "";
+    let sharedSecret = "";
+    let joined = false;
+
+    function toBase64(bytes) {
+      let binary = "";
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+      }
+      return btoa(binary);
+    }
+
+    function fromBase64(value) {
+      const binary = atob(value);
+      return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    }
+
+    async function deriveKey(secret, salt) {
+      const material = await crypto.subtle.importKey(
+        "raw",
+        encoder.encode(secret),
+        "PBKDF2",
+        false,
+        ["deriveKey"]
+      );
+      return crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt, iterations: 250000, hash: "SHA-256" },
+        material,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+    }
+
+    function addMessage(sender, text, isSystem = false) {
+      const item = document.createElement("li");
+      if (isSystem) {
+        item.className = "system";
+        item.textContent = text;
+      } else {
+        const name = document.createElement("strong");
+        name.textContent = sender + ": ";
+        item.append(name, document.createTextNode(text));
+      }
+      messages.append(item);
+      messages.scrollTop = messages.scrollHeight;
+    }
+
+    joinForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      joinError.textContent = "";
+      if (!window.crypto || !window.crypto.subtle) {
+        joinError.textContent = "Le chiffrement n’est pas disponible. Ouvrez cette page en HTTPS.";
+        return;
+      }
+      nickname = nicknameInput.value.trim();
+      sharedSecret = secretInput.value;
+      if (!nickname || sharedSecret.length < 8) {
+        joinError.textContent = "Saisissez un pseudo et une phrase secrète d’au moins 8 caractères.";
+        return;
+      }
+      joined = true;
+      nicknameInput.disabled = true;
+      secretInput.disabled = true;
+      joinForm.querySelector("button").disabled = true;
+      messageInput.disabled = false;
+      sendButton.disabled = false;
+      if (socket.connected) socket.emit("rejoindre", nickname);
+      messageInput.focus();
+    });
+
+    chatForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const text = messageInput.value.trim();
+      if (!joined || !text || !socket.connected) return;
+
+      sendButton.disabled = true;
+      try {
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const key = await deriveKey(sharedSecret, salt);
+        const ciphertext = await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv },
+          key,
+          encoder.encode(text)
+        );
+        socket.emit("message-chiffre", {
+          de: nickname,
+          texteChiffre: toBase64(new Uint8Array(ciphertext)),
+          iv: toBase64(iv),
+          salt: toBase64(salt)
+        });
+        messageInput.value = "";
+      } catch (error) {
+        addMessage("SecureCom", "Impossible de chiffrer le message.", true);
+        console.error("Échec du chiffrement :", error);
+      } finally {
+        sendButton.disabled = false;
+        messageInput.focus();
+      }
+    });
+
+    socket.on("connect", () => {
+      if (joined) socket.emit("rejoindre", nickname);
+    });
+
+    socket.on("disconnect", () => {
+      addMessage("SecureCom", "Connexion au serveur interrompue. Reconnexion en cours…", true);
+      sendButton.disabled = true;
+    });
+
+    socket.on("liste-utilisateurs", (connectedUsers) => {
+      users.replaceChildren();
+      connectedUsers.forEach((name) => {
+        const item = document.createElement("li");
+        item.textContent = name;
+        users.append(item);
+      });
+    });
+
+    socket.on("message-systeme", (text) => addMessage("SecureCom", text, true));
+
+    socket.on("message-chiffre", async (data) => {
+      if (!joined || !data || typeof data.texteChiffre !== "string" || typeof data.iv !== "string" || typeof data.salt !== "string") return;
+      try {
+        const key = await deriveKey(sharedSecret, fromBase64(data.salt));
+        const plaintext = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: fromBase64(data.iv) },
+          key,
+          fromBase64(data.texteChiffre)
+        );
+        addMessage(typeof data.de === "string" ? data.de : "Utilisateur", decoder.decode(plaintext));
+      } catch (error) {
+        addMessage("SecureCom", "Message reçu illisible : vérifiez que vous utilisez la même phrase secrète.", true);
+        console.error("Échec du déchiffrement :", error);
+      }
+    });
+  </script>
+</body>
+</html>
